@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the leading v, for example 0.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $version = "${{ inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $version = "${{ github.ref_name }}" -replace '^v', ''
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$') {
+            throw "Invalid version '$version'"
+          }
+          $base = ($version -split '[-+]')[0]
+          $parts = @($base.Split('.') + '0', '0', '0')
+          $numeric = ($parts[0..2] -join '.') + '.0'
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "numeric=$numeric" >> $env:GITHUB_OUTPUT
+          "tag=v$version" >> $env:GITHUB_OUTPUT
+
+      - name: Test and build
+        shell: pwsh
+        run: ./gradlew mingwTest spotlessCheck linkReleaseExecutableMingw "-Pversion=${{ steps.version.outputs.version }}"
+
+      - name: Stage binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/dist | Out-Null
+          Copy-Item build/bin/mingw/releaseExecutable/jdk.exe build/dist/jdk.exe -Force
+
+      - name: Set PE metadata
+        shell: pwsh
+        run: |
+          $rcedit = Join-Path $env:RUNNER_TEMP 'rcedit.exe'
+          Invoke-WebRequest 'https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe' -OutFile $rcedit
+          $hash = (Get-FileHash $rcedit -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '3e7801db1a5edbec91b49a24a094aad776cb4515488ea5a4ca2289c400eade2a') {
+            throw "rcedit checksum mismatch: $hash"
+          }
+          & $rcedit build/dist/jdk.exe `
+            --set-file-version "${{ steps.version.outputs.version }}" `
+            --set-product-version "${{ steps.version.outputs.version }}" `
+            --set-version-string "ProductName" "JDK Selector" `
+            --set-version-string "CompanyName" "Egor Pishii" `
+            --set-version-string "FileDescription" "JDK Selector" `
+            --set-version-string "LegalCopyright" "Copyright (c) 2026 Egor Pishii" `
+            --set-version-string "OriginalFilename" "jdk.exe"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" "/DMyAppVersionNumeric=${{ steps.version.outputs.numeric }}" installer/jdk-selector.iss
+
+      - name: Rename portable binary
+        shell: pwsh
+        run: |
+          $name = "jdk-v${{ steps.version.outputs.version }}-windows-x64.exe"
+          Rename-Item build/dist/jdk.exe $name
+
+      - name: Write checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem build/dist -File |
+            Where-Object Name -ne 'SHA256SUMS' |
+            ForEach-Object {
+              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)" | Out-File -Append -Encoding ascii build/dist/SHA256SUMS
+            }
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: build/dist/*
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: JDK Selector ${{ steps.version.outputs.version }}
+          files: build/dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
+          make_latest: true

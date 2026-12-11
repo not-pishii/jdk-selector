@@ -1,0 +1,4 @@
+package = me.supcheg.selector.win32
+headers = windows.h winreg.h shellapi.h
+compilerOpts = -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0601
+linkerOpts = -ladvapi32 -luser32 -lshell32 -lkernel32
